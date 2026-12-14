@@ -1,59 +1,44 @@
 # Strategy
 
-My own design, built from how the bonding curve itself works and from the
-calibration data shipped in the kit (not from any pilot baseline).
+Two lanes, both deterministic (no clock, no randomness, no network/filesystem).
 
-## Observations that shaped it
+## Main lane — hot curves only
 
-- A curve completes (graduates) at 85 SOL of real reserves, and the size cap
-  (1% of real reserves per reply) grows with that same number, so "real SOL
-  already in the curve" tells me both how far a coin still has to run and how
-  much I am allowed to buy.
-- In the calibration window, coins that reached 20 SOL of real reserves within
-  a handful of slots completed roughly half the time, while coins that ground
-  to the same level over hundreds of slots completed only a few percent of the
-  time. Speed of inflow matters more than the level itself.
-- A creator sale before the entry point was a strong negative marker.
-- Coins that never graduate usually give back most of their gains, so exits
-  matter as much as entries: take profit on strength, trail from the peak,
-  cut fast on weakness, and leave stagnant positions instead of hoping.
+Offline replay search on the dev dataset showed that buying a curve after it has
+already hauled in real SOL is usually adverse selection: the inflow spike becomes the
+exit liquidity for earlier buyers, and every naive "crossing" entry (first time real
+reserves pass 0.5/2/5/10/20/40 SOL, under eleven different exit policies) lost money
+after fees. The one family that survived was **extreme recent activity**: curves with
+very many trades inside the last 50 slots and at least ~25 SOL of real reserves still
+inside the curve tend to run one more short, violent leg.
 
-## Lanes
+So the main lane buys only when a curve traded at least 110 times in the last
+50 slots (current batch included) and holds >= 25 SOL real reserves. Stake is
+0.30 SOL, capped at 1% of the curve's real reserves, minimum 0.05 SOL. Re-entry is
+allowed after an exit while the frenzy lasts. Buy and sell slippage are both the
+widest allowed (10000 bps) so intended orders actually fill two slots later instead
+of being rejected at a worse price — narrow slippage turned intended stops into
+-80% losses in v1.
 
-1. **Velocity lane (main).** Creator has not sold; real reserves at least
-   14 SOL; curve younger than 150 slots; at most 90 trades so far; buys at
-   least 70% of the last 20 trades' SOL volume. Stake 0.30 SOL, capped by the
-   1%-of-reserve rule.
-2. **Maturity lane (main).** Creator has not sold; real reserves at least
-   26 SOL; at least 25 trades; buys at least 65% of recent volume; spot price
-   still at least 60% of the curve's peak spot (not already collapsing).
-   Same stake rule.
-3. **Probe lane (guardrail).** Tiny 0.02 SOL tickets on curves with at least
-   4 SOL real reserves, at least 6 trades and at least 50% recent buy share.
-   Probes only run while fewer than 26 round trips are done-or-open and never
-   take more than 3 of the 5 position slots, so they cannot crowd out the
-   main lanes. Their only job is the 20-coin round-trip guardrail; they exit
-   at +18%, -18%, after 300 slots, or after 40 further trades on the curve.
+Exits (spot vs entry cost): hard stop at 72% of entry, take-profit at +60%,
+trailing exit (sell below 70% of peak spot once the peak reached +40%), stagnant
+exit (held >= 200 slots and below +15%), hard time exit at 800 slots.
 
-One ticket per mint, ever: at roughly 1.25% protocol-plus-creator fees and a
-fixed transaction fee per order, re-entering the same coin mostly pays fees
-to the curve.
+v1 ("graduation velocity" entries at 14 SOL real within 150 slots of creation,
+0.68 stop, 2.0x take-profit, 2000 bps sell slippage) lost -3.00 SOL on the dev
+grade: 143 main tickets lost -2.96 SOL. It was dropped entirely.
 
-## Exits (main lane)
+## Probe lane — guardrail round trips
 
-- Hard stop at 68% of entry cost per token.
-- Take profit at 2.0x entry cost per token.
-- Trailing exit: once the peak spot reaches 1.45x entry cost, sell if spot
-  falls below 72% of the peak spot.
-- Stagnation: sell after 2,500 slots if still below 1.15x; sell regardless
-  after 12,000 slots.
-- Collapse: sell if the last 15 trades are under 30% buys while below 1.2x.
-- Completed curves are closed by the harness itself; I never sell into them.
+Ranking requires at least 20 coins with a round trip of >= 0.01 SOL each. A probe
+lane buys 0.02 SOL tickets (minimum 0.012 SOL after the 1%-of-reserve cap) on liquid
+curves (>= 4 SOL real, >= 6 trades, buy share of the last 20 trades >= 50%, price
+at least 50% of its peak, age <= 5000 slots), at most 3 committed positions, one
+probe per mint, until 26 round trips are banked. Probe exits: +18% take-profit,
+-18% stop, 300-slot time exit, or 40 further trades.
 
-## Guardrails and determinism
+## Determinism
 
-Buys use 800 bps slippage tolerance, sells 2,000 bps. All state is kept in
-insertion-ordered maps fed by the batch stream; no clock, no randomness, no
-network, no file reads. The bot only trades mints that traded in the current
-batch for entries, and only held positions for exits, so it stays cheap to run
-over a 6-hour window.
+Only insertion-ordered Maps/Sets fed by the batch stream are iterated. The batch
+slot is the only time source. `grade-local` runs the bot twice and both action
+logs matched byte-for-byte for every version graded so far.

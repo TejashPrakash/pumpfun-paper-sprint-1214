@@ -1,48 +1,44 @@
-// Own strategy: graduation-velocity entries, maturity entries, and cheap guardrail probes.
+// Own strategy: extreme-activity ("hot curve") entries, plus cheap guardrail probes.
 //
-// Idea in one paragraph: a pump.fun curve graduates at 85 SOL of real reserves, so the
-// distance left to run is visible in the curve itself. Coins that haul in real SOL very
-// fast (few trades, high buy share, creator not selling) complete far more often than
-// coins that grind to the same reserve level slowly, so the main lane rewards speed of
-// inflow rather than size alone. A second, slower lane takes mature curves that are
-// still attracting buyers with breadth. Both lanes sell on strength (trailing step-down
-// from the peak price) and cut on weakness, because coins that fail to graduate mostly
-// give their gains back. A separate probe lane buys tiny 0.02 SOL tickets on liquid
-// curves and exits within a few hundred slots: it exists so the 20-coin round-trip
-// guardrail is met even in a quiet window, whatever the main lanes do.
+// Idea in one paragraph: on these curves, buying after a coin has already hauled in a lot
+// of real SOL is usually adverse selection — the inflow spike is the exit liquidity for
+// whoever bought earlier. Offline replay search over the dev dataset found the one family
+// that survives fees and the 2-slot latency: coins with extreme recent activity (very many
+// trades inside the last 50 slots) and at least ~25 SOL of real reserves still inside the
+// curve tend to keep running for a short, violent leg, and a tight take-profit / trailing
+// exit captures part of that leg while a fast stop cuts the fades. So the main lane buys
+// only when a curve is hot by that measure, re-enters after an exit while the frenzy lasts,
+// and always uses wide slippage so intended exits actually fill instead of being rejected
+// two slots later at a worse price. A separate probe lane buys tiny 0.02 SOL tickets on
+// liquid curves and exits within a few hundred slots: it exists so the 20-coin round-trip
+// guardrail is met even in a quiet window, whatever the main lane does.
 //
 // Determinism: only insertion-ordered Maps fed by the batch stream are iterated, there
-// is no clock and no randomness (the hello slot stream is the only time source).
+// is no clock and no randomness (the batch slot stream is the only time source).
 
 import type { Batch, BotState, BuyInput, OrderInput, SellInput } from './vendor/makefun-bot.ts';
 
-const LAMPORTS = 1_000_000_000n;
 const SOL = 1_000_000_000;
 
-// main lane
+// main (hot) lane
 const MAIN_STAKE = 300_000_000n;          // 0.30 SOL target stake
 const MAIN_MIN_BUY = 50_000_000n;         // below this the ticket is not worth its fees
-const VELOCITY_REAL_SOL = 14;             // real reserves (SOL) for the fast lane
-const VELOCITY_MAX_AGE_SLOTS = 150;
-const VELOCITY_MAX_TRADES = 90;
-const VELOCITY_MIN_BUY_SHARE = 0.7;
-const MATURE_REAL_SOL = 26;
-const MATURE_MIN_TRADES = 25;
-const MATURE_MIN_BUY_SHARE = 0.65;
-const MATURE_MAX_PEAK_DRAWDOWN = 0.6;     // spot must still be >= 60% of its peak spot
+const HOT_REAL_SOL = 25;                  // real reserves (SOL) already inside the curve
+const HOT_WINDOW_SLOTS = 50;              // activity window, in slots
+const HOT_MIN_TRADES = 110;               // trades inside the window that count as frenzy
 
-// exits (spot price vs cost per token, fees on the way in already inside the cost)
-const MAIN_HARD_STOP = 0.68;
-const MAIN_TRAIL_ARM = 1.45;              // peak ratio that arms the trailing exit
-const MAIN_TRAIL_KEEP = 0.72;             // sell when spot falls below 72% of peak spot
-const MAIN_TAKE_PROFIT = 2.0;
-const MAIN_STAGNANT_SLOTS = 2_500;
+// main exits (spot price vs cost per token; entry fees already inside the cost)
+const MAIN_HARD_STOP = 0.72;
+const MAIN_TRAIL_ARM = 1.4;               // peak ratio that arms the trailing exit
+const MAIN_TRAIL_KEEP = 0.7;              // sell when spot falls below 70% of peak spot
+const MAIN_TAKE_PROFIT = 1.6;
+const MAIN_STAGNANT_SLOTS = 200;
 const MAIN_STAGNANT_RATIO = 1.15;
-const MAIN_MAX_HOLD_SLOTS = 12_000;
-const MAIN_COLLAPSE_BUY_SHARE = 0.3;
+const MAIN_MAX_HOLD_SLOTS = 800;
 
 // probe lane (guardrail round trips)
 const PROBE_STAKE = 20_000_000n;          // 0.02 SOL: clears the 0.01 SOL round-trip bar
+const PROBE_MIN_BUY = 12_000_000n;
 const PROBE_MIN_REAL_SOL = 4;
 const PROBE_MIN_TRADES = 6;
 const PROBE_MIN_BUY_SHARE = 0.5;
@@ -54,8 +50,7 @@ const PROBE_STOP = 0.82;
 const PROBE_MAX_HOLD_SLOTS = 300;
 const PROBE_MAX_TRADES_AFTER = 40;
 
-const BUY_SLIPPAGE_BPS = 800;
-const SELL_SLIPPAGE_BPS = 2_000;
+const SLIPPAGE_BPS = 10_000;              // widest allowed: exits/entries fill at market
 
 interface RecentTrade {
   buy: boolean;
@@ -64,22 +59,18 @@ interface RecentTrade {
 }
 
 interface Track {
-  mint: string;
   createdSlot: number | null;
-  creator: string | null;
-  initialPrice: number | null;
   peakPrice: number | null;
   lastPrice: number | null;
-  lastTradeSlot: number;
   trades: number;
-  creatorSoldSol: number;
-  recent: RecentTrade[];
+  recent: RecentTrade[];                  // last 30 trades, for probe buy share
+  tradeSlots: number[];                   // slots of recent trades, for the hot window
 }
 
 interface HeldInfo {
   kind: 'main' | 'probe';
   fillSlot: number;
-  entryPrice: number;   // cost lamports per token from the fill (fees in)
+  entryPrice: number;                     // cost lamports per token from the fill (fees in)
   peakSpot: number;
   tradesAtEntry: number;
 }
@@ -94,37 +85,40 @@ export function createStrategy() {
   const tracks = new Map<string, Track>();
   const held = new Map<string, HeldInfo>();
   const orderKind = new Map<string, 'main' | 'probe' | 'sell'>();
-  const attempted = new Set<string>();        // one ticket per mint, ever (fees punish churn)
-  const roundTrips = new Set<string>();       // mints with a completed >=0.01 SOL round trip
+  const probed = new Set<string>();       // one probe ticket per mint (round trips count mints)
+  const roundTrips = new Set<string>();   // mints with a completed round trip
   let counter = 0;
 
   function trackFor(mint: string): Track {
     let t = tracks.get(mint);
     if (t === undefined) {
-      t = {
-        mint, createdSlot: null, creator: null, initialPrice: null, peakPrice: null,
-        lastPrice: null, lastTradeSlot: -1, trades: 0, creatorSoldSol: 0, recent: [],
-      };
+      t = { createdSlot: null, peakPrice: null, lastPrice: null, trades: 0, recent: [], tradeSlots: [] };
       tracks.set(mint, t);
     }
     return t;
   }
 
-  function recentStats(t: Track, n: number) {
-    const w = t.recent.slice(-n);
+  function buyShare20(t: Track): number {
+    const w = t.recent.slice(-20);
     let buySol = 0;
     let sellSol = 0;
-    const buyers = new Set<string>();
     for (const r of w) {
-      if (r.buy) { buySol += r.sol; buyers.add(r.user); } else { sellSol += r.sol; }
+      if (r.buy) buySol += r.sol; else sellSol += r.sol;
     }
-    return { buyShare: buySol + sellSol > 0 ? buySol / (buySol + sellSol) : 0, buyers: buyers.size, count: w.length };
+    return buySol + sellSol > 0 ? buySol / (buySol + sellSol) : 0;
+  }
+
+  function probeOpenCount(): number {
+    let n = 0;
+    for (const h of held.values()) if (h.kind === 'probe') n += 1;
+    return n;
   }
 
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const orders: OrderInput[] = [];
     const capOrders = state.hello.caps.max_orders_per_batch;
     const tx = state.txFeeLamports();
+    const slot = batch.slot;
 
     // --- fills: learn entry prices, drop closed positions, count round trips
     for (const f of batch.fills) {
@@ -159,22 +153,18 @@ export function createStrategy() {
       if (!activeSeen.has(e.mint)) { activeSeen.add(e.mint); activeMints.push(e.mint); }
       if (e.event === 'CreateEvent') {
         t.createdSlot = e.slot;
-        t.creator = e.creator;
         const p = spotPrice({ virtual_quote_reserves: BigInt(e.virtual_quote_reserves), virtual_token_reserves: BigInt(e.virtual_token_reserves) });
-        if (p !== null) { t.initialPrice = p; t.peakPrice = p; t.lastPrice = p; }
+        if (p !== null) { t.peakPrice = p; t.lastPrice = p; }
       } else if (e.event === 'TradeEvent') {
         const p = spotPrice({ virtual_quote_reserves: BigInt(e.virtual_quote_reserves), virtual_token_reserves: BigInt(e.virtual_token_reserves) });
         if (p !== null) {
           t.lastPrice = p;
           if (t.peakPrice === null || p > t.peakPrice) t.peakPrice = p;
-          if (t.initialPrice === null) t.initialPrice = p;
         }
         t.trades += 1;
-        t.lastTradeSlot = e.slot;
-        const sol = Number(BigInt(e.sol_amount)) / SOL;
-        t.recent.push({ buy: e.is_buy, sol, user: e.user });
+        t.tradeSlots.push(e.slot);
+        t.recent.push({ buy: e.is_buy, sol: Number(BigInt(e.sol_amount)) / SOL, user: e.user });
         if (t.recent.length > 30) t.recent.splice(0, t.recent.length - 30);
-        if (!e.is_buy && t.creator !== null && e.user === t.creator) t.creatorSoldSol += sol;
       }
     }
 
@@ -185,7 +175,7 @@ export function createStrategy() {
       else pendingSellMints.add(p.order.mint);
     }
 
-    // --- exits first: they free attention (not cash, until they fill) and stop bleeds
+    // --- exits first: free the slot and stop bleeds
     for (const [mint, pos] of state.positions) {
       if (orders.length >= capOrders || pendingSellMints.has(mint)) continue;
       const curve = state.curves.get(mint);
@@ -196,7 +186,7 @@ export function createStrategy() {
       if (spot > info.peakSpot) info.peakSpot = spot;
       const ratio = spot / info.entryPrice;
       const peakRatio = info.peakSpot / info.entryPrice;
-      const heldSlots = batch.slot - info.fillSlot;
+      const heldSlots = slot - info.fillSlot;
       const t = tracks.get(mint);
       let sell = false;
       if (info.kind === 'probe') {
@@ -206,14 +196,13 @@ export function createStrategy() {
       } else {
         if (ratio <= MAIN_HARD_STOP || ratio >= MAIN_TAKE_PROFIT) sell = true;
         else if (peakRatio >= MAIN_TRAIL_ARM && spot <= info.peakSpot * MAIN_TRAIL_KEEP) sell = true;
-        else if (heldSlots >= MAIN_MAX_HOLD_SLOTS) sell = true;
         else if (heldSlots >= MAIN_STAGNANT_SLOTS && ratio < MAIN_STAGNANT_RATIO) sell = true;
-        else if (t !== undefined && ratio < 1.2 && recentStats(t, 15).buyShare < MAIN_COLLAPSE_BUY_SHARE) sell = true;
+        else if (heldSlots >= MAIN_MAX_HOLD_SLOTS) sell = true;
       }
       if (!sell) continue;
       const id = `s${++counter}`;
       orderKind.set(id, 'sell');
-      orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id: id } satisfies SellInput);
+      orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SLIPPAGE_BPS, client_id: id } satisfies SellInput);
     }
 
     // --- entries: only mints that traded in this batch can be fresh candidates
@@ -221,8 +210,7 @@ export function createStrategy() {
     let committed = state.committedPositionCount();
     for (const mint of activeMints) {
       if (orders.length >= capOrders) break;
-      if (attempted.has(mint) || held.has(mint) || pendingBuyMints.has(mint)) continue;
-      if (state.positions.has(mint)) continue;
+      if (held.has(mint) || pendingBuyMints.has(mint) || state.positions.has(mint)) continue;
       const curve = state.curves.get(mint);
       const t = tracks.get(mint);
       if (curve === undefined || curve.complete || t === undefined) continue;
@@ -230,52 +218,44 @@ export function createStrategy() {
       if (spot === null || spot <= 0) continue;
       const realSol = Number(curve.real_quote_reserves) / SOL;
       const cap = state.maxBuyLamports(mint);
-      const age = t.createdSlot !== null ? batch.slot - t.createdSlot : Number.POSITIVE_INFINITY;
-      const stats = recentStats(t, 20);
-      const offPeak = t.peakPrice !== null && t.peakPrice > 0 ? spot / t.peakPrice : 1;
-      const creatorClean = t.creatorSoldSol <= 0;
       const slotsLeft = state.hello.caps.max_open_positions - committed;
 
-      const velocity = creatorClean && realSol >= VELOCITY_REAL_SOL && age <= VELOCITY_MAX_AGE_SLOTS
-        && t.trades <= VELOCITY_MAX_TRADES && stats.buyShare >= VELOCITY_MIN_BUY_SHARE;
-      const mature = creatorClean && realSol >= MATURE_REAL_SOL && t.trades >= MATURE_MIN_TRADES
-        && stats.buyShare >= MATURE_MIN_BUY_SHARE && offPeak >= MATURE_MAX_PEAK_DRAWDOWN && age <= 60_000;
-
-      if (velocity || mature) {
+      // hot lane: extreme recent activity on a curve with real reserves inside.
+      // Re-entry is allowed after an exit while the frenzy lasts (no one-ticket rule).
+      const cutoff = slot - HOT_WINDOW_SLOTS;
+      while (t.tradeSlots.length > 0 && t.tradeSlots[0] < cutoff) t.tradeSlots.shift();
+      const hot = realSol >= HOT_REAL_SOL && t.tradeSlots.length >= HOT_MIN_TRADES;
+      if (hot) {
         if (slotsLeft <= 0) continue;
         const amount = cap < MAIN_STAKE ? cap : MAIN_STAKE;
-        if (amount < MAIN_MIN_BUY) continue; // curve still small; a later trade may pass
+        if (amount < MAIN_MIN_BUY) continue;
         if (free < amount + tx) continue;
         const id = `m${++counter}`;
         orderKind.set(id, 'main');
-        orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id } satisfies BuyInput);
-        attempted.add(mint);
+        orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: SLIPPAGE_BPS, client_id: id } satisfies BuyInput);
         free -= amount + tx;
         committed += 1;
         continue;
       }
 
       // probe lane: only while the guardrail count is still short, and never above half the book
+      if (probed.has(mint)) continue;
       if (roundTrips.size + probeOpenCount() >= PROBE_TARGET_ROUND_TRIPS) continue;
       if (slotsLeft <= 0 || committed >= PROBE_MAX_COMMITTED) continue;
+      const age = t.createdSlot !== null ? slot - t.createdSlot : Number.POSITIVE_INFINITY;
+      const offPeak = t.peakPrice !== null && t.peakPrice > 0 ? spot / t.peakPrice : 1;
       const probeOk = realSol >= PROBE_MIN_REAL_SOL && t.trades >= PROBE_MIN_TRADES
-        && stats.buyShare >= PROBE_MIN_BUY_SHARE && offPeak >= 0.5 && age <= PROBE_MAX_AGE_SLOTS;
+        && buyShare20(t) >= PROBE_MIN_BUY_SHARE && offPeak >= 0.5 && age <= PROBE_MAX_AGE_SLOTS;
       if (!probeOk) continue;
       const amount = cap < PROBE_STAKE ? cap : PROBE_STAKE;
-      if (amount < 12_000_000n) continue; // must clear the 0.01 SOL bar after any resize
+      if (amount < PROBE_MIN_BUY) continue; // must clear the 0.01 SOL bar after any resize
       if (free < amount + tx) continue;
       const id = `p${++counter}`;
       orderKind.set(id, 'probe');
-      orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id } satisfies BuyInput);
-      attempted.add(mint);
+      orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: SLIPPAGE_BPS, client_id: id } satisfies BuyInput);
+      probed.add(mint);
       free -= amount + tx;
       committed += 1;
-    }
-
-    function probeOpenCount(): number {
-      let n = 0;
-      for (const h of held.values()) if (h.kind === 'probe') n += 1;
-      return n;
     }
 
     return orders;
@@ -283,5 +263,3 @@ export function createStrategy() {
 
   return onBatch;
 }
-
-export { LAMPORTS };
