@@ -28,10 +28,10 @@ const HOT_WINDOW_SLOTS = 50;              // activity window, in slots
 const HOT_MIN_TRADES = 110;               // trades inside the window that count as frenzy
 
 // main exits (spot price vs cost per token; entry fees already inside the cost)
-const MAIN_HARD_STOP = 0.72;
+const MAIN_HARD_STOP = 0.66;
 const MAIN_TRAIL_ARM = 1.4;               // peak ratio that arms the trailing exit
-const MAIN_TRAIL_KEEP = 0.7;              // sell when spot falls below 70% of peak spot
-const MAIN_TAKE_PROFIT = 1.6;
+const MAIN_TRAIL_KEEP = 0.65;             // sell when spot falls below 65% of peak spot
+const MAIN_TAKE_PROFIT = 3.0;
 const MAIN_STAGNANT_SLOTS = 200;
 const MAIN_STAGNANT_RATIO = 1.15;
 const MAIN_MAX_HOLD_SLOTS = 800;

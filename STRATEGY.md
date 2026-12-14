@@ -20,9 +20,11 @@ widest allowed (10000 bps) so intended orders actually fill two slots later inst
 of being rejected at a worse price — narrow slippage turned intended stops into
 -80% losses in v1.
 
-Exits (spot vs entry cost): hard stop at 72% of entry, take-profit at +60%,
-trailing exit (sell below 70% of peak spot once the peak reached +40%), stagnant
-exit (held >= 200 slots and below +15%), hard time exit at 800 slots.
+Exits (spot vs entry cost): hard stop at 66% of entry, take-profit at +200%,
+trailing exit (sell below 65% of peak spot once the peak reached +40%), stagnant
+exit (held >= 200 slots and below +15%), hard time exit at 800 slots. (The looser
+take-profit/stop pairing was kept after offline replay + dev grading: winners cut
+at +60% kept running, and the trailing/time exits captured more of the leg.)
 
 v1 ("graduation velocity" entries at 14 SOL real within 150 slots of creation,
 0.68 stop, 2.0x take-profit, 2000 bps sell slippage) lost -3.00 SOL on the dev
